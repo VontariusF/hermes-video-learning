@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+User=hermes
+Group=hermes
 WorkingDirectory=/opt/hermes-video-learning
 Environment=VIDEO_LEARNING_ROOT=/opt/hermes-video-learning/data
 EnvironmentFile=/opt/hermes-video-learning/.env

@@ -1,10 +1,6 @@
 *.pyc
 __pycache__/
 .env
-*.json
-!topic_registry_seed.json
-artifacts/
-skills/
-state.json
+data/
 yt_cookies.txt
 *.log

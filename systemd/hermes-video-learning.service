@@ -5,7 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=root
+User=hermes
+Group=hermes
 EnvironmentFile=/opt/hermes-video-learning/.env
 ExecStart=/usr/bin/python3 /opt/hermes-video-learning/scripts/run_weekly_video_learning.py
 StandardOutput=journal

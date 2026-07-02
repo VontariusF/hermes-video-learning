@@ -21,7 +21,7 @@ import time
 import threading
 import requests
 from pathlib import Path
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify
 
 # Setup paths
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +30,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from hermes_video_learning.runner import VideoLearningSystem
 from hermes_video_learning.control_plane import (
     build_candidate_card,
+    build_topic_proposal_card,
     parse_callback,
     build_learning_card,
 )
@@ -105,8 +106,6 @@ def send_candidate_card(candidate):
 
 def send_topic_card(topic):
     """Send a topic proposal card."""
-    card = build_candidate_card.__wrapped__ if hasattr(build_candidate_card, "__wrapped__") else None
-    from hermes_video_learning.control_plane import build_topic_proposal_card
     card = build_topic_proposal_card(topic)
     text = card["text"]
     reply_markup = card.get("reply_markup")

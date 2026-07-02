@@ -12,6 +12,57 @@ Autonomous multi-source learning loop that discovers content from YouTube, acade
 6. **Telegram Summary** - Sends a completion notification with what was learned and the value captured
 7. **Skill Promotion** - After 3+ learnings in a topic, auto-generates a `SKILL.md` playbook stub
 
+## Quick Start
+
+### 1. Clone and Install Dependencies
+
+```bash
+git clone https://github.com/VontariusF/hermes-video-learning.git
+cd hermes-video-learning
+pip3 install -r requirements.txt
+```
+
+### 2. Install System Dependencies
+
+```bash
+# bun JS runtime (required by yt-dlp for YouTube JS challenges)
+curl -fsSL https://bun.sh/install | bash
+
+# ffmpeg
+sudo apt-get install -y ffmpeg
+
+# yt-dlp
+pip3 install yt-dlp
+```
+
+### 3. Run the Onboarding Wizard
+
+```bash
+python3 scripts/onboard.py
+```
+
+The wizard walks you through everything:
+
+- **Dependency check** - Verifies Python, yt-dlp, bun, ffmpeg, Flask are installed
+- **Telegram bot setup** - Guides you through creating a bot via @BotFather and getting your chat ID
+- **YouTube cookies** - Explains how to install the "Get cookies.txt LOCALLY" browser extension and export cookies
+- **Topic selection** - Pick from 18 preset topics or add your own custom topics
+- **Configuration** - Sets data directory, bun path, optional GitHub token
+- **Service installation** - Optionally installs systemd services + cron sweep
+- **Verification** - Health check to confirm everything is working
+
+That's it. The wizard generates your `.env` file, creates the topic registry, and installs the services.
+
+### Manual Setup
+
+If you prefer to configure manually instead of using the wizard:
+
+1. Copy `.env.example` to `.env` and fill in all values
+2. Create your data directory (`mkdir -p data`)
+3. Create a `data/topic_registry.json` (see [Topic Registry](#topic-registry) below)
+4. Install services: `sudo ./scripts/setup_weekly_video_learning.sh`
+5. Install cron sweep (see [Cron Sweep](#cron-sweep) below)
+
 ## Architecture
 
 ```
@@ -35,115 +86,18 @@ Autonomous multi-source learning loop that discovers content from YouTube, acade
 └─────────────────────────────────────────────────────────────┘
 ```
 
-## Setup
+## Getting YouTube Cookies
 
-### Prerequisites
-
-- Linux server (Ubuntu 22.04+ recommended)
-- Python 3.10+
-- A Telegram bot token (create one via [@BotFather](https://t.me/BotFather))
-- Your Telegram chat ID
-
-### 1. Install System Dependencies
-
-```bash
-# yt-dlp for YouTube subtitle/search
-pip3 install yt-dlp
-
-# bun JS runtime (required by yt-dlp to solve YouTube JS challenges)
-curl -fsSL https://bun.sh/install | bash
-# bun installs to ~/.bun/bin/bun
-
-# ffmpeg
-apt-get install -y ffmpeg
-
-# Python packages
-pip3 install -r requirements.txt
-```
-
-### 2. Get YouTube Cookies
-
-YouTube blocks cloud provider IPs. You need cookies from a browser session to bypass this.
+YouTube blocks cloud provider IPs. The system uses `yt-dlp` with cookies to bypass this.
 
 1. Install the **"Get cookies.txt LOCALLY"** browser extension:
    - Chrome: [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/cclelndahbckbenkjhflpdbgdldlbecc)
    - Firefox: [Get cookies.txt LOCALLY](https://addons.mozilla.org/en-US/firefox/addon/get-cookies-txt-locally/)
-
-2. Open YouTube in your browser and make sure you are logged in.
-
-3. Click the extension icon and export cookies for `youtube.com`. Save the file as `yt_cookies.txt`.
-
-4. Upload `yt_cookies.txt` to your server:
-   ```bash
-   scp yt_cookies.txt root@<your-server>:/opt/hermes-video-learning/yt_cookies.txt
-   ```
+2. Open YouTube in your browser and make sure you are logged in
+3. Click the extension icon and export cookies for `youtube.com`
+4. Save as `yt_cookies.txt` in the repo root (or set `YT_COOKIES_PATH` in `.env`)
 
 > **Note:** Cookies expire periodically. If transcripts stop fetching, re-export and re-upload. Refresh every 2-4 weeks.
-
-### 3. Clone and Install
-
-```bash
-git clone https://github.com/VontariusF/hermes-video-learning.git /opt/hermes-video-learning
-cd /opt/hermes-video-learning
-pip3 install -r requirements.txt
-```
-
-### 4. Configure Environment
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` with your values:
-
-```bash
-VIDEO_LEARNING_TELEGRAM_BOT_TOKEN=<your-bot-token>
-VIDEO_LEARNING_TELEGRAM_CHAT_ID=<your-chat-id>
-VIDEO_LEARNING_TELEGRAM_THREAD_ID=
-VIDEO_LEARNING_ROOT=/opt/hermes-video-learning/data
-YT_COOKIES_PATH=/opt/hermes-video-learning/yt_cookies.txt
-BUN_PATH=/root/.bun/bin/bun
-GITHUB_TOKEN=
-```
-
-### 5. Install systemd Services
-
-```bash
-./scripts/setup_weekly_video_learning.sh
-```
-
-Or manually:
-
-```bash
-sudo cp systemd/learning-notifier.service /etc/systemd/system/
-sudo cp systemd/hermes-video-learning.service /etc/systemd/system/
-sudo cp systemd/hermes-video-learning.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now learning-notifier.service
-sudo systemctl enable --now hermes-video-learning.timer
-```
-
-### 6. Install Cron Sweep
-
-```bash
-cat > /etc/cron.d/hermes-video-learning <<'EOF'
-# Learning notifier sweep every 2 hours
-0 */2 * * * root curl -sf -X POST http://localhost:7894/notify/check >> /tmp/learning_notifier_cron.log 2>&1
-EOF
-```
-
-### 7. Verify
-
-```bash
-# Check notifier health
-curl http://localhost:7894/health
-
-# Trigger a manual discovery cycle
-python3 scripts/run_weekly_video_learning.py
-
-# Check timer schedule
-systemctl list-timers hermes-video-learning.timer
-```
 
 ## Topic Registry
 
@@ -160,9 +114,27 @@ Topics are stored in `data/topic_registry.json`. Each topic has:
 
 The system auto-proposes new subtopics based on expansion triggers in `scoring.py`. Proposed topics appear as Telegram cards with Approve / Reject buttons.
 
-### Default Topics
+### Preset Topics (selectable during onboarding)
 
-Finance, M&A, Business, Trading, Asset Management, Coding, Yield Protocols, Hermes AI Agents, AI Agent Architecture, AI Self-Improvement, LLM Tooling
+Finance, M&A, Business, Trading, Asset Management, Coding, Yield Protocols, Hermes AI Agents, AI Agent Architecture, AI Self-Improvement, LLM Tooling, Venture Capital, Data Science, Product Management, Marketing, Crypto / Web3, Real Estate, Legal
+
+### Custom Topics
+
+Add custom topics during onboarding, or manually add them to `topic_registry.json`:
+
+```json
+{
+  "slug": "climate-tech",
+  "name": "Climate Tech",
+  "status": "active",
+  "thesis": "Track decarbonization, carbon credits, and clean energy infrastructure.",
+  "keywords": ["climate", "carbon", "clean energy", "decarbonization", "esg"],
+  "learned_count": 0,
+  "learned_video_ids": [],
+  "notes": [],
+  "metadata": {}
+}
+```
 
 ## Learning Artifacts
 
@@ -196,6 +168,18 @@ The system uses `yt-dlp` to download subtitle files (VTT format) and parses them
 
 ## Configuration
 
+### Environment Variables
+
+| Variable | Required | Description |
+|---|---|---|
+| `VIDEO_LEARNING_TELEGRAM_BOT_TOKEN` | Yes | Bot token from @BotFather |
+| `VIDEO_LEARNING_TELEGRAM_CHAT_ID` | Yes | Your Telegram chat ID |
+| `VIDEO_LEARNING_TELEGRAM_THREAD_ID` | No | Forum thread ID (empty for non-forum) |
+| `VIDEO_LEARNING_ROOT` | Yes | Data directory path |
+| `YT_COOKIES_PATH` | Yes | Path to YouTube cookies file |
+| `BUN_PATH` | Yes | Path to bun binary |
+| `GITHUB_TOKEN` | No | GitHub token for higher API rate limits |
+
 ### automation.json
 
 Auto-created at `data/automation.json` on first run:
@@ -209,7 +193,7 @@ Auto-created at `data/automation.json` on first run:
   "min_score_threshold": 75,
   "youtube_templates": ["{topic}", "{topic} deep dive", "{topic} masterclass"],
   "paper_templates": ["{topic}", "{topic} valuation", "{topic} risk"],
-  "github_templates": ["{topic}", "{topic} toolkit", "{topic} playbook"]
+  "github_templates": ["{topic}", "{topic} toolkit", "{{topic} playbook"]
 }
 ```
 
@@ -225,6 +209,15 @@ OnCalendar=Mon,Fri *-*-* 09:00:00 America/New_York
 ### Adjusting Candidate Volume
 
 In `scripts/learning_notifier.py`, `MAX_PER_SWEEP` controls how many candidate cards are sent per sweep.
+
+### Cron Sweep
+
+```bash
+cat > /etc/cron.d/hermes-video-learning <<'EOF'
+# Learning notifier sweep every 2 hours
+0 */2 * * * root curl -sf -X POST http://localhost:7894/notify/check >> /tmp/learning_notifier_cron.log 2>&1
+EOF
+```
 
 ## File Layout
 
@@ -243,9 +236,10 @@ hermes-video-learning/
 │   ├── runner.py                # Stateful coordinator (VideoLearningSystem)
 │   └── scheduler.py             # Mon/Wed/Fri cadence helper
 ├── scripts/
-│   ├── learning_notifier.py            # Flask + Telegram bot (port 7894)
-│   ├── run_weekly_video_learning.py    # Weekly discovery entry point
-│   └── setup_weekly_video_learning.sh  # systemd installer
+│   ├── onboard.py                       # Interactive setup wizard
+│   ├── learning_notifier.py             # Flask + Telegram bot (port 7894)
+│   ├── run_weekly_video_learning.py     # Weekly discovery entry point
+│   └── setup_weekly_video_learning.sh   # systemd installer
 ├── systemd/
 │   ├── learning-notifier.service
 │   ├── hermes-video-learning.service
