@@ -1,0 +1,17 @@
+[Unit]
+Description=Hermes Learning Notifier (TG Approval Bot)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hermes-video-learning
+Environment=VIDEO_LEARNING_ROOT=/opt/hermes-video-learning/data
+EnvironmentFile=/opt/hermes-video-learning/.env
+ExecStart=/usr/bin/python3 /opt/hermes-video-learning/scripts/learning_notifier.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/var/log/learning-notifier.log
+StandardError=append:/var/log/learning-notifier.log
+
+[Install]
+WantedBy=multi-user.target

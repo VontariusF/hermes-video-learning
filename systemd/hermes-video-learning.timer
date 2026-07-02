@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Hermes Weekly Video Learning on Mon/Wed/Fri
+
+[Timer]
+OnCalendar=Mon,Wed,Fri *-*-* 09:00:00 America/New_York
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target
