@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import List, Optional, Sequence
 
 from .models import LearningArtifact, TopicNode, VideoCandidate, utc_now_iso
+
+log = logging.getLogger(__name__)
 
 
 def _sanitize_id(video_id: str) -> str:
@@ -18,11 +21,16 @@ def _sanitize_id(video_id: str) -> str:
 
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "you", "your", "have",
-    "have", "are", "was", "were", "been", "will", "can", "could", "would", "should",
+    "are", "was", "were", "been", "will", "can", "could", "would", "should",
     "into", "about", "what", "when", "where", "there", "their", "they", "them",
     "than", "then", "those", "these", "because", "after", "before", "over", "under",
     "through", "using", "use", "used", "also", "just", "more", "most", "much",
     "very", "not", "but", "has", "had", "did", "done", "its", "it's", "we", "our",
+    "something", "anything", "yourself", "themselves", "everyone", "actually",
+    "important", "different", "together", "without", "another", "already",
+    "however", "although", "between", "looking", "getting", "going", "being",
+    "having", "other", "some", "many", "such", "same", "here", "only", "even",
+    "still", "back", "again", "away", "both", "want", "make", "like", "need",
 }
 
 
@@ -49,20 +57,24 @@ def normalize_transcript(transcript: object) -> str:
 def _vtt_to_text(vtt_path: str) -> str:
     """Parse a WebVTT subtitle file into plain text lines."""
     lines = []
-    seen = set()
+    prev = None
     with open(vtt_path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("WEBVTT") or line.startswith("Kind:") or line.startswith("Language:"):
                 continue
-            if "-->" in line or line.isdigit():
+            if "-->" in line:
+                continue
+            # Skip cue identifiers (digit-only lines immediately before timestamps)
+            if line.isdigit():
                 continue
             # Strip VTT timestamp tags like <00:00:01.360> and <c> tags
             clean = re.sub(r"<[^>]+>", "", line)
             clean = clean.strip()
-            if clean and clean not in seen:
-                seen.add(clean)
+            # Only dedupe consecutive duplicates
+            if clean and clean != prev:
                 lines.append(clean)
+                prev = clean
     return "\n".join(lines) if lines else ""
 
 
@@ -71,13 +83,26 @@ def _fetch_subtitle_ytdlp(video_id: str) -> Optional[str]:
     import subprocess
     import tempfile
     import os
+    import glob
 
     cookies_path = os.getenv("YT_COOKIES_PATH", "yt_cookies.txt")
     bun_path = os.getenv("BUN_PATH", "bun")
     out_dir = tempfile.mkdtemp(prefix="yt_sub_")
     out_tmpl = os.path.join(out_dir, "%(id)s")
+
+    # Resolve relative cookies path against likely locations
+    if not os.path.isabs(cookies_path):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for candidate in (
+            os.path.join(os.getcwd(), cookies_path),
+            os.path.join(repo_root, cookies_path),
+        ):
+            if os.path.exists(candidate):
+                cookies_path = candidate
+                break
+
     try:
-        subprocess.run(
+        result = subprocess.run(
             [
                 "yt-dlp",
                 "--cookies", cookies_path,
@@ -92,12 +117,24 @@ def _fetch_subtitle_ytdlp(video_id: str) -> Optional[str]:
             ],
             capture_output=True, text=True, timeout=120,
         )
-        # Find the subtitle file
-        for fname in os.listdir(out_dir):
-            if fname.endswith(".vtt"):
-                return _vtt_to_text(os.path.join(out_dir, fname))
+        vtt_files = sorted(glob.glob(os.path.join(out_dir, "*.vtt")))
+        if not vtt_files:
+            log.warning("yt-dlp produced no subtitles for %s (stderr: %s)", video_id, result.stderr[-200:] if result.stderr else "empty")
+            return None
+        # Prefer .en. subtitle over auto-generated or other langs
+        preferred = [f for f in vtt_files if ".en." in os.path.basename(f)]
+        chosen = preferred[0] if preferred else vtt_files[0]
+        text = _vtt_to_text(chosen)
+        if text:
+            log.info("Fetched transcript for %s: %d chars", video_id, len(text))
+        else:
+            log.warning("VTT parse produced empty text for %s", video_id)
+        return text
+    except subprocess.TimeoutExpired:
+        log.warning("yt-dlp timed out for %s", video_id)
         return None
-    except Exception:
+    except Exception as e:
+        log.warning("yt-dlp failed for %s: %s", video_id, e)
         return None
     finally:
         import shutil
@@ -157,7 +194,10 @@ def extract_claims(sentences: Sequence[str], limit: int = 7) -> List[str]:
     )
     for sentence in sentences:
         lower = sentence.lower()
-        if any(term in lower for term in claim_terms) or any(ch.isdigit() for ch in sentence):
+        has_claim_term = any(term in lower for term in claim_terms)
+        has_digit = any(ch.isdigit() for ch in sentence)
+        # Only include if there's a causal/claim term, or a digit AND a claim term together
+        if has_claim_term:
             claims.append(sentence)
         if len(claims) >= limit:
             break
@@ -173,11 +213,21 @@ def extract_vocabulary(text: str, limit: int = 10) -> List[str]:
 def summarize_transcript(sentences: Sequence[str], candidate: VideoCandidate) -> str:
     if not sentences:
         return "No transcript was available, so the artifact is a planning placeholder."
+    # Build topic terms from the candidate's matched topics
+    topic_terms = set()
+    # Common high-signal terms
+    topic_terms.update(("framework", "strategy", "risk", "execution", "architecture"))
+    # Pull from matched topic keywords by looking at title/description
+    text_for_terms = f"{candidate.title} {candidate.description} {candidate.normalized_text}".lower()
+    for word in re.findall(r"[a-z]{4,}", text_for_terms):
+        topic_terms.add(word)
     scores = []
     for idx, sentence in enumerate(sentences):
         score = 0.0
         lower = sentence.lower()
-        score += sum(lower.count(term) for term in ("framework", "strategy", "risk", "valuation", "execution", "architecture"))
+        for term in topic_terms:
+            if term in lower:
+                score += 0.3
         if len(sentence) > 120:
             score += 0.5
         if idx < 3:
@@ -254,6 +304,8 @@ class TranscriptLearner:
         extra_notes: Optional[Sequence[str]] = None,
     ) -> LearningArtifact:
         text = normalize_transcript(transcript)
+        if len(text.strip()) < 50:
+            raise ValueError("transcript_too_short: transcript is empty or under 50 characters")
         sentences = split_sentences(text)
         summary = summarize_transcript(sentences, candidate)
         takeaways = extract_key_takeaways(sentences)

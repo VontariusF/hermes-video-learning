@@ -162,8 +162,8 @@ class VideoLearningSystem:
 
     def _best_effort_source_text(self, candidate: VideoCandidate) -> str:
         if candidate.source_type == "youtube":
-            return fetch_youtube_transcript_text(candidate.source_key) or candidate.normalized_text or ""
-        return candidate.normalized_text or candidate.description or candidate.title
+            return fetch_youtube_transcript_text(candidate.source_key) or ""
+        return candidate.normalized_text or candidate.description or ""
 
     def _learn_candidate(
         self,
@@ -184,6 +184,7 @@ class VideoLearningSystem:
 
     def process_learning_queue(self, max_jobs: int = 1) -> List[LearningArtifact]:
         artifacts: List[LearningArtifact] = []
+        self.state.recover_stuck_job()
         if self.state.data.get("active_learning_job"):
             return artifacts
         processed = 0
@@ -195,24 +196,27 @@ class VideoLearningSystem:
             topic = self.registry.by_slug(topic_slug) if topic_slug else None
             if not topic or topic.status != "active":
                 self.state.fail_active_job(candidate.source_key, "missing_active_topic")
-                break
+                continue
             transcript = self._best_effort_source_text(candidate)
+            if not transcript or len(transcript.strip()) < 50:
+                self.state.fail_active_job(candidate.source_key, "transcript_unavailable")
+                continue
             artifact = self._learn_candidate(candidate, transcript, topic)
             if artifact:
                 artifacts.append(artifact)
                 processed += 1
             else:
-                break
+                continue
         return artifacts
 
     def rescore_learning_queue(self) -> List[VideoCandidate]:
         queued = self.state.rescore_queue()
         rescored: List[VideoCandidate] = []
         for candidate in queued:
-            score = rank_candidates([candidate], self.registry, seen_ids=set())[0] if candidate else None
-            if score:
-                self.state.upsert_candidate(score)
-                rescored.append(score)
+            ranked = rank_candidates([candidate], self.registry, seen_ids=set())
+            if ranked:
+                self.state.upsert_candidate(ranked[0])
+                rescored.append(ranked[0])
         return rescored
 
     def weekly_digest(self) -> str:

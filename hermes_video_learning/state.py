@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, List, Optional
 
 from .models import LearningArtifact, TopicNode, VideoCandidate
 
 
 DEFAULT_REJECT_COOLDOWN_DAYS = 7
 DEFAULT_RETRY_BACKOFF_MINUTES = 15
+STUCK_JOB_TTL_MINUTES = 10
 
 
 def _parse_iso(value: Optional[str]) -> Optional[datetime]:
@@ -33,6 +37,7 @@ def _utcnow() -> datetime:
 class VideoLearningState:
     def __init__(self, path: Path | str):
         self.path = Path(path)
+        self._lock = threading.RLock()
         self.data = {
             "candidates": [],
             "topic_proposals": [],
@@ -53,8 +58,42 @@ class VideoLearningState:
             self.data.update(payload)
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2, sort_keys=True))
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Atomic write: temp file + rename
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(self.path.parent), suffix=".tmp", prefix=".state_"
+            )
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(self.data, f, indent=2, sort_keys=True)
+                os.replace(tmp_path, self.path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+
+    def recover_stuck_job(self) -> None:
+        """Release an active_learning_job stuck for longer than STUCK_JOB_TTL_MINUTES."""
+        with self._lock:
+            job = self.data.get("active_learning_job")
+            if not job:
+                return
+            candidate = self.get_candidate(job)
+            if not candidate:
+                self.data["active_learning_job"] = ""
+                self.save()
+                return
+            started = _parse_iso(candidate.learning_started_at)
+            if started and (_utcnow() - started).total_seconds() > STUCK_JOB_TTL_MINUTES * 60:
+                candidate.status = "failed"
+                candidate.last_error = "stuck_job_recovery"
+                candidate.last_attempt_at = _utcnow().isoformat()
+                self.upsert_candidate(candidate)
+                self.data["active_learning_job"] = ""
+                self.save()
 
     def upsert_candidate(self, candidate: VideoCandidate) -> None:
         items = [
@@ -248,41 +287,46 @@ class VideoLearningState:
         return True
 
     def dequeue_next_candidate(self) -> Optional[VideoCandidate]:
-        if self.data.get("active_learning_job"):
-            return self.get_candidate(self.data["active_learning_job"])
-        queue = self.data.get("learning_queue", [])
-        while queue:
-            video_id = queue[0]
-            candidate = self.get_candidate(video_id)
-            if not candidate:
-                queue = queue[1:]
-                self.data["learning_queue"] = queue
-                self.save()
-                continue
-            if candidate.status == "failed":
-                next_retry = _parse_iso(candidate.next_retry_at)
-                if next_retry and next_retry > _utcnow():
+        with self._lock:
+            if self.data.get("active_learning_job"):
+                return self.get_candidate(self.data["active_learning_job"])
+            queue = self.data.get("learning_queue", [])
+            while queue:
+                video_id = queue[0]
+                candidate = self.get_candidate(video_id)
+                if not candidate:
+                    queue = queue[1:]
                     self.data["learning_queue"] = queue
                     self.save()
-                    return None
-            if candidate.status in {"suppressed", "learned"} and not candidate.hard_blacklisted:
-                queue = queue[1:]
-                self.data["learning_queue"] = queue
+                    continue
+                if candidate.status == "failed":
+                    next_retry = _parse_iso(candidate.next_retry_at)
+                    if next_retry and next_retry > _utcnow():
+                        # Skip past this failed candidate, try the next one
+                        queue = queue[1:]
+                        self.data["learning_queue"] = queue
+                        self.save()
+                        continue
+                if candidate.status in {"suppressed", "learned"} and not candidate.hard_blacklisted:
+                    queue = queue[1:]
+                    self.data["learning_queue"] = queue
+                    self.save()
+                    continue
+                if candidate.hard_blacklisted:
+                    queue = queue[1:]
+                    self.data["learning_queue"] = queue
+                    self.save()
+                    continue
+                self.data["active_learning_job"] = video_id
+                candidate.status = "learning"
+                candidate.learning_started_at = _utcnow().isoformat()
+                candidate.last_attempt_at = candidate.learning_started_at
+                self.upsert_candidate(candidate)
                 self.save()
-                continue
-            if candidate.hard_blacklisted:
-                queue = queue[1:]
-                self.data["learning_queue"] = queue
-                self.save()
-                continue
-            self.data["active_learning_job"] = video_id
-            candidate.status = "learning"
-            candidate.learning_started_at = _utcnow().isoformat()
-            candidate.last_attempt_at = candidate.learning_started_at
-            self.upsert_candidate(candidate)
+                return candidate
+            self.data["learning_queue"] = []
             self.save()
-            return candidate
-        return None
+            return None
 
     def complete_active_job(self, artifact: LearningArtifact) -> None:
         video_id = artifact.video_id

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-learning_notifier.py — Telegram approval bot for the Hermes Video Learning System.
+learning_notifier.py - Telegram approval bot for the Hermes Video Learning System.
 
 Runs as a Flask service on port 7894.
 - Sends inline approval cards for pending learning candidates (with buttons)
@@ -8,6 +8,7 @@ Runs as a Flask service on port 7894.
 - On "Approve & Learn": fetches transcript, generates learning artifact, sends confirmation
 - On "Reject": marks candidate suppressed
 - On "Defer": marks candidate deferred
+- Background thread drains learning queue every 60s
 
 Trigger a notification sweep: GET/POST http://localhost:7894/notify/check
 Health check: GET http://localhost:7894/health
@@ -33,14 +34,13 @@ from hermes_video_learning.control_plane import (
     build_topic_proposal_card,
     parse_callback,
     build_learning_card,
+    build_learning_summary_text,
 )
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger(__name__)
 
@@ -50,6 +50,12 @@ CHAT_ID = os.getenv("VIDEO_LEARNING_TELEGRAM_CHAT_ID", "")
 LEARNING_ROOT = os.getenv("VIDEO_LEARNING_ROOT", str(REPO_ROOT / "data"))
 PORT = 7894
 MAX_PER_SWEEP = 5
+QUEUE_DRAIN_INTERVAL = 60  # seconds
+
+# Fail fast if credentials are missing
+if not BOT_TOKEN or not CHAT_ID:
+    log.error("VIDEO_LEARNING_TELEGRAM_BOT_TOKEN and VIDEO_LEARNING_TELEGRAM_CHAT_ID must be set")
+    sys.exit(1)
 
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 NOTIFIED_F = Path(LEARNING_ROOT) / "tg_notified.json"
@@ -81,14 +87,16 @@ def _save_notified(notified):
 def tg(method, **kwargs):
     try:
         r = requests.post(f"{TG}/{method}", json=kwargs, timeout=35)
-        return r.json()
+        resp = r.json()
+        if not resp.get("ok") and method != "answerCallbackQuery":
+            log.warning("Telegram %s returned: %s", method, resp.get("description", "unknown"))
+        return resp
     except Exception as e:
         log.error("Telegram %s error: %s", method, e)
         return {}
 
 
 def send_candidate_card(candidate):
-    """Send a candidate card with inline keyboard buttons."""
     card = build_candidate_card(candidate)
     text = card["text"]
     reply_markup = card.get("reply_markup")
@@ -105,7 +113,6 @@ def send_candidate_card(candidate):
 
 
 def send_topic_card(topic):
-    """Send a topic proposal card."""
     card = build_topic_proposal_card(topic)
     text = card["text"]
     reply_markup = card.get("reply_markup")
@@ -121,7 +128,6 @@ def send_topic_card(topic):
 
 
 def check_and_notify():
-    """Send inline approval cards for unnotified pending candidates."""
     notified = _load_notified()
     candidates = system.state.candidates()
     pending = [
@@ -130,7 +136,6 @@ def check_and_notify():
         and c.video_id not in notified
         and c.score >= 75
     ]
-    # Sort by score descending
     pending.sort(key=lambda c: c.score, reverse=True)
 
     sent = 0
@@ -145,7 +150,10 @@ def check_and_notify():
             log.info("Sent candidate card: %s (score=%.1f)", candidate.title[:50], candidate.score)
         else:
             log.error("Failed to send card for %s", candidate.video_id)
-        time.sleep(0.5)  # Rate limit
+        time.sleep(0.5)
+
+    if len(pending) > 0 and sent == 0:
+        log.warning("Sweep found %d pending candidates but sent 0 cards (check Markdown escaping or score threshold)", len(pending))
 
     _save_notified(notified)
     log.info("Learning notifier sweep: sent %d cards (of %d pending)", sent, len(pending))
@@ -153,20 +161,21 @@ def check_and_notify():
 
 
 def handle_callback(cb):
-    """Process a Telegram callback_query from inline keyboard buttons."""
     data = cb.get("data", "")
     msg_id = cb.get("message", {}).get("message_id")
     parsed = parse_callback(data)
+
+    # Always answer the callback to remove the loading spinner
     if not parsed:
+        tg("answerCallbackQuery", callback_query_id=cb.get("id"), text="Unrecognized action")
         return
+
+    tg("answerCallbackQuery", callback_query_id=cb.get("id"))
 
     kind = parsed["kind"]
     action = parsed["action"]
     target_id = parsed["target_id"]
     log.info("Callback: kind=%s action=%s target=%s", kind, action, target_id)
-
-    # Answer the callback to remove loading state
-    tg("answerCallbackQuery", callback_query_id=cb.get("id"))
 
     if kind == "candidate":
         candidate = system.state.get_candidate(target_id)
@@ -175,54 +184,27 @@ def handle_callback(cb):
             return
 
         if action == "approve":
-            # Approve and learn
             log.info("Approving candidate: %s", target_id)
             approved = system.approve_candidate(target_id)
             if approved:
-                # Process learning queue
                 artifacts = system.process_learning_queue(max_jobs=3)
                 if artifacts:
-                    for artifact in artifacts:
-                        card = build_learning_card(artifact)
-                        tg("sendMessage",
-                            chat_id=CHAT_ID,
-                            text=card["text"],
-                            parse_mode="Markdown",
-                            disable_web_page_preview=True,
-                        )
-                    send_learning_summary(artifacts)
-                    tg("editMessageText",
-                        chat_id=CHAT_ID,
-                        message_id=msg_id,
-                        text=f"Approved & Learned: {candidate.title[:50]}",
-                    )
+                    _send_artifact_notifications(artifacts)
+                    _safe_edit_message(msg_id, f"Approved & Learned: {candidate.title[:50]}")
                 else:
-                    tg("editMessageText",
-                        chat_id=CHAT_ID,
-                        message_id=msg_id,
-                        text=f"Approved (learning queued): {candidate.title[:50]}",
-                    )
+                    _safe_edit_message(msg_id, f"Approved (learning queued): {candidate.title[:50]}")
             else:
                 tg("sendMessage", chat_id=CHAT_ID, text=f"Failed to approve {target_id}")
 
         elif action == "reject":
             system.reject_candidate(target_id)
-            tg("editMessageText",
-                chat_id=CHAT_ID,
-                message_id=msg_id,
-                text=f"Rejected: {candidate.title[:50]}",
-            )
+            _safe_edit_message(msg_id, f"Rejected: {candidate.title[:50]}")
 
         elif action == "defer":
             system.defer_candidate(target_id)
-            tg("editMessageText",
-                chat_id=CHAT_ID,
-                message_id=msg_id,
-                text=f"Deferred: {candidate.title[:50]}",
-            )
+            _safe_edit_message(msg_id, f"Deferred: {candidate.title[:50]}")
 
         elif action == "expand":
-            # Send a message about expanding topics
             topics = ", ".join(candidate.matched_topics) if candidate.matched_topics else "general"
             tg("sendMessage",
                 chat_id=CHAT_ID,
@@ -233,37 +215,66 @@ def handle_callback(cb):
         if action == "approve":
             topic = system.approve_topic(target_id)
             if topic:
-                tg("editMessageText",
-                    chat_id=CHAT_ID,
-                    message_id=msg_id,
-                    text=f"Topic Approved: {topic.name}",
-                )
+                _safe_edit_message(msg_id, f"Topic Approved: {topic.name}")
+            else:
+                tg("sendMessage", chat_id=CHAT_ID, text=f"Failed to approve topic {target_id}")
         elif action == "reject":
             topic = system.reject_topic(target_id)
             if topic:
-                tg("editMessageText",
-                    chat_id=CHAT_ID,
-                    message_id=msg_id,
-                    text=f"Topic Rejected: {topic.name}",
-                )
+                _safe_edit_message(msg_id, f"Topic Rejected: {topic.name}")
         elif action == "defer":
-            tg("editMessageText",
-                chat_id=CHAT_ID,
-                message_id=msg_id,
-                text=f"Topic Deferred: {target_id}",
-            )
+            _safe_edit_message(msg_id, f"Topic Deferred: {target_id}")
+
+
+def _send_artifact_notifications(artifacts):
+    """Send individual learning cards + a batch summary."""
+    for artifact in artifacts:
+        card = build_learning_card(artifact)
+        tg("sendMessage",
+            chat_id=CHAT_ID,
+            text=card["text"],
+            parse_mode="Markdown",
+            disable_web_page_preview=True,
+        )
+    summary = build_learning_summary_text(artifacts)
+    if summary:
+        # Send summary as plain text (no parse_mode) to avoid Markdown failures
+        tg("sendMessage",
+            chat_id=CHAT_ID,
+            text=summary,
+            disable_web_page_preview=True,
+        )
+
+
+def _safe_edit_message(msg_id, text):
+    """Edit message text, gracefully handling missing msg_id."""
+    if not msg_id:
+        tg("sendMessage", chat_id=CHAT_ID, text=text)
+        return
+    tg("editMessageText", chat_id=CHAT_ID, message_id=msg_id, text=text)
 
 
 def telegram_polling_loop():
-    """Background thread: long-poll Telegram for callback_query updates."""
     log.info("Telegram polling started (chat_id=%s)", CHAT_ID)
     offset = 0
+    consecutive_errors = 0
     while True:
         try:
             resp = tg("getUpdates", offset=offset, timeout=30)
             if not resp.get("ok"):
-                time.sleep(5)
+                # Detect 409 conflict (duplicate instance)
+                if resp.get("error_code") == 409:
+                    log.error("Telegram 409 Conflict: another instance is running. Exiting.")
+                    sys.exit(1)
+                consecutive_errors += 1
+                if consecutive_errors > 10:
+                    log.error("Too many consecutive polling errors, backing off 60s")
+                    time.sleep(60)
+                    consecutive_errors = 0
+                else:
+                    time.sleep(5)
                 continue
+            consecutive_errors = 0
             for update in resp.get("result", []):
                 offset = update.get("update_id", offset) + 1
                 cb = update.get("callback_query")
@@ -277,16 +288,35 @@ def telegram_polling_loop():
             time.sleep(5)
 
 
+def queue_drain_loop():
+    """Background thread: periodically drain the learning queue."""
+    log.info("Queue drain thread started (interval=%ds)", QUEUE_DRAIN_INTERVAL)
+    while True:
+        try:
+            time.sleep(QUEUE_DRAIN_INTERVAL)
+            queue = system.state.data.get("learning_queue", [])
+            if queue:
+                log.info("Queue drain: %d items pending", len(queue))
+                artifacts = system.process_learning_queue(max_jobs=5)
+                if artifacts:
+                    _send_artifact_notifications(artifacts)
+                    log.info("Queue drain: processed %d artifacts", len(artifacts))
+        except Exception as e:
+            log.error("Queue drain error: %s", e)
+
+
 # Flask routes
 @app.route("/health")
 def health():
     candidates = system.state.candidates()
     pending = [c for c in candidates if c.status == "pending_review"]
+    queue = system.state.data.get("learning_queue", [])
     return jsonify({
         "status": "ok",
         "chat_id": CHAT_ID,
         "total_candidates": len(candidates),
         "pending_review": len(pending),
+        "learning_queue": len(queue),
     })
 
 
@@ -305,46 +335,21 @@ def notify_topic(slug):
     return jsonify({"sent": ok})
 
 
-
-def send_learning_summary(artifacts):
-    """Send a batch summary to Telegram after learning completes."""
-    if not artifacts:
-        return
-    lines = []
-    for i, artifact in enumerate(artifacts, 1):
-        takeaways = artifact.key_takeaways[:2]
-        takeaway_text = "; ".join(takeaways) if takeaways else "N/A"
-        lines.append(
-            f"{i}. *{artifact.title[:60]}*\n"
-            f"   Topic: {artifact.topic_name} | Takeaways: {takeaway_text}"
-        )
-    summary_text = (
-        f"\U0001f4ca *Learning Session Complete*\n"
-        f"Processed {len(artifacts)} item(s):\n\n"
-        + "\n".join(lines)
-    )
-    tg("sendMessage", chat_id=CHAT_ID, text=summary_text, parse_mode="Markdown",
-       disable_web_page_preview=True)
-
-
-def process_and_notify(max_jobs=5):
-    """Process the learning queue and send summary notifications."""
-    artifacts = system.process_learning_queue(max_jobs=max_jobs)
+@app.route("/process", methods=["GET", "POST"])
+def process_queue():
+    """Manually trigger learning queue processing."""
+    artifacts = system.process_learning_queue(max_jobs=5)
     if artifacts:
-        for artifact in artifacts:
-            card = build_learning_card(artifact)
-            tg("sendMessage", chat_id=CHAT_ID, text=card["text"], parse_mode="Markdown",
-               disable_web_page_preview=True)
-        send_learning_summary(artifacts)
-        log.info("Learning batch complete: %d artifacts", len(artifacts))
-    else:
-        log.info("No artifacts produced from learning queue")
-    return artifacts
+        _send_artifact_notifications(artifacts)
+    return jsonify({"processed": len(artifacts)})
+
 
 if __name__ == "__main__":
-    # Start polling thread
     poller = threading.Thread(target=telegram_polling_loop, daemon=True)
     poller.start()
+
+    drainer = threading.Thread(target=queue_drain_loop, daemon=True)
+    drainer.start()
 
     log.info("Starting Learning Notifier on port %d", PORT)
     app.run(host="0.0.0.0", port=PORT, debug=False)
