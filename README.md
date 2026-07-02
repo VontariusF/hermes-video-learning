@@ -149,7 +149,44 @@ Each approved candidate produces a JSON + Markdown artifact containing:
 
 Artifacts are stored at `data/learning/artifacts/`.
 
-After 3+ learnings in a topic, a `SKILL.md` playbook stub is generated at `data/learning/skills/<topic>/SKILL.md`.
+After 3+ learnings in a topic, a Hermes-compatible `SKILL.md` is generated at `data/learning/skills/<topic>/SKILL.md`. Each subsequent learning enriches the skill with new takeaways, vocabulary, and reference docs.
+
+### Skill Format
+
+Generated skills follow the [Hermes authoring standards](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills#skillmd-format):
+
+- **YAML frontmatter** with name, description (<=60 chars), version, tags, category
+- **When to Use** section with trigger conditions
+- **Core Thesis** from the topic registry
+- **Key Knowledge** section accumulating takeaways across all artifacts
+- **Domain Vocabulary** aggregated from all learnings
+- **Pitfalls** section with known limitations
+- **Verification** section with source URLs
+- **References** pointer for progressive disclosure
+
+Each artifact is also copied to `data/learning/skills/<topic>/references/<video_id>.md` so the agent can drill into specific learnings via Hermes' progressive disclosure pattern (`skill_view` with a reference path).
+
+### Using Skills with Hermes
+
+The generated skill directory is compatible with Hermes' skills system. To make your accumulated learnings available to a Hermes agent:
+
+1. Copy or symlink the skills directory:
+   ```bash
+   ln -s /opt/hermes-video-learning/data/learning/skills ~/.hermes/skills/video-learning
+   ```
+
+2. Or configure Hermes to scan the directory as an external skill source:
+   ```yaml
+   # ~/.hermes/config.yaml
+   skills:
+     external_dirs:
+       - /opt/hermes-video-learning/data/learning/skills
+   ```
+
+3. The agent can then invoke accumulated knowledge as a skill:
+   ```
+   /finance What valuation framework applies here?
+   ```
 
 ## Telegram Flow
 

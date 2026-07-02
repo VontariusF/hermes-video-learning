@@ -244,7 +244,7 @@ def summarize_transcript(sentences: Sequence[str], candidate: VideoCandidate) ->
 
 
 class LearningStore:
-    """Durable storage for artifacts and optional reusable skill/playbook notes."""
+    """Durable storage for artifacts and Hermes-compatible skill generation."""
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
@@ -274,20 +274,177 @@ class LearningStore:
     def skill_path(self, topic_slug: str) -> Path:
         return self.skill_dir / topic_slug / "SKILL.md"
 
+    def skill_dir_path(self, topic_slug: str) -> Path:
+        return self.skill_dir / topic_slug
+
+    def skill_references_dir(self, topic_slug: str) -> Path:
+        return self.skill_dir_path(topic_slug) / "references"
+
     def maybe_write_skill_stub(self, artifact: LearningArtifact, topic: TopicNode) -> Optional[Path]:
+        """Generate or update a Hermes-compatible SKILL.md after 3+ learnings.
+
+        Produces a proper SKILL.md with YAML frontmatter and the standard
+        section order per Hermes authoring standards. Accumulates knowledge
+        across multiple artifacts rather than being write-once.
+        """
         repeated = topic.learned_count >= 3
         if not repeated:
             return None
-        path = self.skill_path(topic.slug)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text(
-                f"# {topic.name} Learning Playbook\n\n"
-                f"## Why this exists\n{topic.thesis or 'Reusable workflow notes for repeated learning in this topic.'}\n\n"
-                f"## Trigger\nGenerated after repeated learning sessions reached the promotion threshold.\n\n"
-                f"## Current Evidence\n- {artifact.title}\n- {artifact.source_url}\n"
-            )
-        return path
+
+        skill_file = self.skill_path(topic.slug)
+        skill_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Always copy the latest artifact as a reference doc
+        refs_dir = self.skill_references_dir(topic.slug)
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        ref_path = refs_dir / f"{_sanitize_id(artifact.video_id)}.md"
+        ref_path.write_text(artifact.to_markdown())
+
+        # Build or update the SKILL.md
+        existing = ""
+        if skill_file.exists():
+            existing = skill_file.read_text()
+
+        skill_md = self._build_skill_md(topic, artifact, existing)
+        skill_file.write_text(skill_md)
+        log.info("Updated skill: %s (learned_count=%d)", topic.slug, topic.learned_count)
+        return skill_file
+
+    def _build_skill_md(self, topic: TopicNode, latest: LearningArtifact, existing: str) -> str:
+        """Build a Hermes-compatible SKILL.md from accumulated learnings."""
+        import hashlib
+
+        # Parse existing frontmatter if present
+        has_frontmatter = existing.startswith("---")
+        existing_body = existing
+        if has_frontmatter:
+            parts = existing.split("---", 2)
+            if len(parts) >= 3:
+                existing_body = parts[2].strip()
+
+        # YAML frontmatter
+        description = f"Accumulated learnings on {topic.name.lower()} from {topic.learned_count} sources"
+        if len(description) > 60:
+            description = description[:57] + "..."
+
+        frontmatter = (
+            "---\n"
+            f"name: {topic.slug}\n"
+            f'description: "{description}"\n'
+            "version: 1.0.0\n"
+            "metadata:\n"
+            "  hermes:\n"
+            f"    tags: [{topic.slug}, learning, accumulated]\n"
+            f"    category: learning\n"
+            "---\n\n"
+        )
+
+        # Build standard sections per Hermes authoring standards
+        # Section: Title
+        title_section = f"# {topic.name} Knowledge Base\n\n"
+
+        # Section: When to Use
+        when_to_use = (
+            "## When to Use\n"
+            f"Reference this skill when working on topics related to {topic.name.lower()}.\n"
+            f"This knowledge was accumulated from {topic.learned_count} learning sessions.\n\n"
+        )
+
+        # Section: Summary (thesis + latest summary)
+        thesis = topic.thesis or f"Reusable workflow notes for {topic.name}."
+        summary_section = f"## Core Thesis\n{thesis}\n\n"
+
+        # Section: Procedure / Key Knowledge (accumulated takeaways)
+        procedure_lines = []
+        # Try to extract accumulated takeaways from reference files
+        refs_dir = self.skill_references_dir(topic.slug)
+        if refs_dir.exists():
+            ref_files = sorted(refs_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for ref_file in ref_files[:5]:  # Last 5 artifacts
+                ref_content = ref_file.read_text()
+                # Extract Key Takeaways section
+                in_takeaways = False
+                for line in ref_content.split("\n"):
+                    if "## Key Takeaways" in line:
+                        in_takeaways = True
+                        continue
+                    if in_takeaways and line.startswith("## "):
+                        break
+                    if in_takeaways and line.strip().startswith("- "):
+                        procedure_lines.append(line.strip())
+        # Dedupe while preserving order
+        seen_takeaways = set()
+        unique_takeaways = []
+        for line in procedure_lines:
+            if line not in seen_takeaways:
+                seen_takeaways.add(line)
+                unique_takeaways.append(line)
+
+        procedure_section = "## Key Knowledge\n"
+        if unique_takeaways:
+            for takeaway in unique_takeaways[:20]:
+                procedure_section += f"{takeaway}\n"
+        else:
+            procedure_section += "- Knowledge accumulated from multiple sources. See references/ for detailed artifacts.\n"
+        procedure_section += "\n"
+
+        # Section: Vocabulary
+        vocab_lines = []
+        if refs_dir.exists():
+            for ref_file in sorted(refs_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:3]:
+                ref_content = ref_file.read_text()
+                in_vocab = False
+                for line in ref_content.split("\n"):
+                    if "## Vocabulary" in line:
+                        in_vocab = True
+                        continue
+                    if in_vocab and line.startswith("## "):
+                        break
+                    if in_vocab and line.strip().startswith("- "):
+                        word = line.strip("- ").strip()
+                        if word not in vocab_lines:
+                            vocab_lines.append(word)
+        vocab_section = "## Domain Vocabulary\n"
+        if vocab_lines:
+            vocab_section += ", ".join(vocab_lines[:15]) + "\n\n"
+        else:
+            vocab_section += "See reference artifacts for domain-specific terminology.\n\n"
+
+        # Section: Pitfalls
+        pitfalls_section = (
+            "## Pitfalls\n"
+            "- Knowledge is extracted from transcripts/papers and may contain simplifications.\n"
+            "- Cross-reference with primary sources for critical decisions.\n"
+            "- Older artifacts may contain outdated information.\n\n"
+        )
+
+        # Section: Verification
+        verification_section = (
+            "## Verification\n"
+            "- Review the references/ directory for full source artifacts.\n"
+            f"- Each artifact includes source URL, transcript excerpt, and generation metadata.\n"
+            f"- Last updated from: {latest.title}\n"
+            f"- Source: {latest.source_url}\n\n"
+        )
+
+        # Section: References (progressive disclosure pointer)
+        refs_section = (
+            "## References\n"
+            "Detailed learning artifacts are in the `references/` directory.\n"
+            "Use `skill_view` with a specific reference path for deeper detail.\n"
+        )
+
+        return (
+            frontmatter
+            + title_section
+            + when_to_use
+            + summary_section
+            + procedure_section
+            + vocab_section
+            + pitfalls_section
+            + verification_section
+            + refs_section
+        )
 
 
 class TranscriptLearner:
