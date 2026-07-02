@@ -55,9 +55,14 @@ def normalize_transcript(transcript: object) -> str:
 
 
 def _vtt_to_text(vtt_path: str) -> str:
-    """Parse a WebVTT subtitle file into plain text lines."""
-    lines = []
-    prev = None
+    """Parse a WebVTT subtitle file into plain text.
+
+    Handles both manual and auto-generated YouTube subtitles.
+    Auto-gen VTT uses a rolling-window pattern where each cue repeats
+    previous text. We extract the diff between consecutive cues to
+    reconstruct the original spoken text.
+    """
+    raw_lines = []
     with open(vtt_path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
@@ -65,17 +70,58 @@ def _vtt_to_text(vtt_path: str) -> str:
                 continue
             if "-->" in line:
                 continue
-            # Skip cue identifiers (digit-only lines immediately before timestamps)
             if line.isdigit():
                 continue
             # Strip VTT timestamp tags like <00:00:01.360> and <c> tags
             clean = re.sub(r"<[^>]+>", "", line)
             clean = clean.strip()
-            # Only dedupe consecutive duplicates
-            if clean and clean != prev:
-                lines.append(clean)
-                prev = clean
-    return "\n".join(lines) if lines else ""
+            if clean:
+                raw_lines.append(clean)
+
+    if not raw_lines:
+        return ""
+
+    # Detect auto-generated rolling pattern:
+    # Each line starts with or contains the previous line's text.
+    # Strategy: extract only the NEW text from each line.
+    result_words = []
+    prev_words = []
+
+    for line in raw_lines:
+        current_words = line.split()
+        if not current_words:
+            continue
+
+        if not prev_words:
+            # First line - take all words
+            result_words.extend(current_words)
+            prev_words = current_words
+            continue
+
+        # Check if this line is a rolling continuation (starts with prev_words or overlap)
+        # Find how many words from the start of current match the end of prev
+        overlap = 0
+        min_len = min(len(prev_words), len(current_words))
+        for i in range(min_len, 0, -1):
+            if current_words[:i] == prev_words[-i:]:
+                overlap = i
+                break
+
+        if overlap > 0 and overlap >= len(prev_words) * 0.3:
+            # Rolling continuation: add only the new words
+            new_words = current_words[overlap:]
+            result_words.extend(new_words)
+            prev_words = current_words
+        elif overlap == 0 and len(current_words) > 3:
+            # Completely new line (manual subtitles or topic change)
+            result_words.extend(current_words)
+            prev_words = current_words
+        else:
+            # Short line, might be continuation fragment
+            result_words.extend(current_words)
+            prev_words = current_words
+
+    return " ".join(result_words) if result_words else ""
 
 
 def _fetch_subtitle_ytdlp(video_id: str) -> Optional[str]:
@@ -150,8 +196,44 @@ def fetch_youtube_transcript_text(video_id: str, languages: Optional[Sequence[st
     return _fetch_subtitle_ytdlp(video_id)
 
 def split_sentences(text: str) -> List[str]:
+    """Split text into sentences. Handles both punctuated and unpunctuated speech."""
+    if not text or not text.strip():
+        return []
+    # First pass: split on sentence-ending punctuation
     parts = re.split(r"(?<=[.!?])\s+", text.replace("\n", " "))
-    return [part.strip() for part in parts if part.strip()]
+    parts = [part.strip() for part in parts if part.strip()]
+
+    # Second pass: for very long segments (auto-gen captions often lack punctuation),
+    # split on spoken transition words and phrase boundaries
+    MAX_SENTENCE_LEN = 300
+    result = []
+    for part in parts:
+        if len(part) <= MAX_SENTENCE_LEN:
+            result.append(part)
+            continue
+        # Split long segments on common spoken-word boundaries
+        # These are natural pause points in speech
+        boundaries = r"(?:\s+)(?=(?:so\s|um\s|uh\s|now\s|okay\s|well\s|but\s|and\s+so\b|right\s+so\b|you\s+know\b|i\s+mean\b|the\s+thing\s+is\b|what\s+we\b|let\s+me\b))"
+        sub_parts = re.split(boundaries, part)
+        for sub in sub_parts:
+            sub = sub.strip()
+            if not sub:
+                continue
+            if len(sub) <= MAX_SENTENCE_LEN:
+                result.append(sub)
+            else:
+                # Last resort: split on commas for extremely long segments
+                comma_parts = re.split(r",\s+", sub)
+                current = ""
+                for cp in comma_parts:
+                    if current and len(current) + len(cp) > MAX_SENTENCE_LEN:
+                        result.append(current.strip())
+                        current = cp
+                    else:
+                        current = f"{current} {cp}" if current else cp
+                if current.strip():
+                    result.append(current.strip())
+    return result
 
 
 def extract_key_takeaways(sentences: Sequence[str], limit: int = 5) -> List[str]:
